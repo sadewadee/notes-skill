@@ -68,4 +68,5 @@ Be honest about evidence: separate what the library says, what the notes say, an
   Check the statuses before building the answer on a source: anything only skimmed is a lead, not evidence. Read it yourself if a recommendation depends on it.
 - Never edit `YouTube/`, `Topics/`, `Concepts/`, `People/` or `Focus/`: they belong to the `yt-brain` worker.
 - If the vault or the folders here look different, read `About this vault.md` and follow what the vault actually contains.
-- If the notes MCP is unavailable, say so in one line and answer from general knowledge, labelled as such.
+- The notes MCP is any connected server that exposes the vault tools (`vault_read`, `vault_list`, `search_query`, `search_simple`, ...), under whatever prefix: a direct connector (`mcp__<server>__vault_read`) or a gateway that namespaces them (`mcp__<gateway>__obsidian__vault_read`). If several expose them, use one for the whole analysis.
+- If no connected server exposes them, say so in one line and answer from general knowledge, labelled as such.

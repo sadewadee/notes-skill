@@ -7,6 +7,8 @@ description: "Use whenever the Obsidian notes MCP is connected to remember: reca
 
 The Obsidian vault behind the notes MCP (tools named vault_read, vault_patch, search_query, search_simple, ...) is the user's long-term memory. Chat memory and conversation history are partial; the vault holds the fuller record.
 
+**Which tools count as the notes MCP:** any connected MCP server that exposes these vault tools, whatever prefix the client gives them. A direct connector shows them as `mcp__<server>__vault_read`; a gateway that bundles several servers may namespace them, as in `mcp__<gateway>__obsidian__vault_read`. The arguments are the same either way. When more than one server exposes them, they usually reach the same vault: pick one and stay with it for the session. Treat the vault as unavailable only when no connected server exposes them.
+
 This skill is the **memory** function: recall the user's own record, and write durable knowledge back. Analysis, audits, reviews, critiques, comparisons and advice belong to the **analyzing-notes** skill, which also reads the learning library (YouTube, Concepts). When a request needs both, analyzing-notes does the reading and this skill does the writing afterwards.
 
 **Core principle: search before reinventing, write back before forgetting.** Reading a note costs almost nothing. Re-deriving a decision, repeating a fixed bug, or asking the user something they already wrote down costs a lot. This applies to any topic, not only projects.
@@ -127,4 +129,4 @@ Check the statuses before relying on a claim: anything only skimmed is a lead, n
 - Before you understand what the task is.
 
 ## If the notes MCP is unavailable
-Say in one line that the vault is not reachable and continue. At the end, list what you would have saved so the user can add it later.
+Check every connected server first: the tools may be namespaced by a gateway (see the top of this skill). If none exposes them, say in one line that the vault is not reachable and continue. At the end, list what you would have saved so the user can add it later.
