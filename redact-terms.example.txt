@@ -1,0 +1,18 @@
+# Account names and handles to hide from the notes vault.
+#
+# Copy this file to ~/.config/notes-skill/redact-terms.txt (or to $NOTES_MCP_HOME/redact-terms.txt)
+# and replace the examples with your own terms. The sync script replaces every match with [akun]
+# in the note's summary, body, name, file name and project folder.
+#
+# Format
+#   - One term per line. Blank lines and lines that start with # are ignored.
+#   - Matching is case-insensitive and whole-token: a term is not touched inside a longer token.
+#     With the term "alice": "Alice" and "alice/notes-skill" (becomes "[akun]/notes-skill") match,
+#     while "malice", "alice_bot", "alice-bot" and "alice.md" do not, because letters, digits,
+#     "_", "." and "-" belong to a token. List "alice-bot" as its own term to hide it as well.
+#   - Text inside [[wikilinks]] is never changed.
+#   - Your local macOS/Linux user name is added automatically. The environment variable
+#     NOTES_SYNC_REDACT_TERMS (comma-separated) adds more terms; all sources are merged.
+
+my-github-handle
+second-account

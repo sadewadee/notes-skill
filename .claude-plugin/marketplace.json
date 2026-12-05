@@ -1,0 +1,14 @@
+{
+  "name": "notes-skill",
+  "owner": {
+    "name": "sadewadee"
+  },
+  "plugins": [
+    {
+      "name": "notes-skill",
+      "source": "./",
+      "description": "Obsidian second-brain skills plus auto-sync of Claude Code memory to the notes MCP vault.",
+      "version": "1.1.0"
+    }
+  ]
+}
