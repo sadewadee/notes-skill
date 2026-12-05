@@ -3471,7 +3471,15 @@ class WorkerSlotTests(EnvTestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.held = []
+        self.threads = []
+        # LIFO: the slots are released first, so a waiting worker can finish; every worker is
+        # joined before the environment patch ends, so none can reach the real state dir.
+        self.addCleanup(self.join_workers)
         self.addCleanup(self.release_slots)
+
+    def join_workers(self):
+        for t in self.threads:
+            t.join(60)
 
     def locks_dir(self):
         d = os.path.join(self.state_dir, "locks")
@@ -3519,6 +3527,7 @@ class WorkerSlotTests(EnvTestCase):
         )
         t.daemon = True
         t.start()
+        self.threads.append(t)
         return t
 
     def write_numbered(self, count):
