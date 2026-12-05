@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.1
+
+- The hook workers now share a machine-wide cap on concurrent summaries. Each summary is a full `claude -p` process, and the per-file debounce only merges edits of the same file, so a burst of different memory files, or several Claude Code sessions writing at once, started one process per file. `NOTES_SYNC_MAX_WORKERS` (default 2, minimum 1) sets the cap, as lock files `slot-<i>.lock` in `~/.config/notes-skill/locks/`; the operating system frees a slot when its worker ends, so a crash leaves nothing stale.
+- A worker that finds no free slot waits and looks again about every 2 seconds. It is a sleeping Python process and runs no `claude` while it waits. It logs `INFO waiting for a worker slot (<n> busy): <path>` once and exits when a newer edit of its file has taken over. `NOTES_SYNC_SLOT_WAIT` (default 3600 seconds) limits the wait: on timeout it logs `WARN slot wait timed out: <path>` and exits without syncing. The next edit of that file, `push` or `sync-all` catches it up.
+- `sync-all` and `push` are unchanged. `sync-all --jobs` is its own limit and adds to the running hook workers.
+- README: how to turn on auto-update for the marketplace, and how to run a working copy with `claude --plugin-dir`.
+
 ## 1.1.0
 
 First public release.

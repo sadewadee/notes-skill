@@ -3456,6 +3456,320 @@ class DebounceTests(EnvTestCase):
         self.assertLessEqual(calls[0]["t1"], calls[1]["t0"])  # never two Haiku calls for one note
 
 
+# --------------------------------------------------------------------------- the machine-wide worker slots
+
+
+class WorkerSlotTests(EnvTestCase):
+    """At most NOTES_SYNC_MAX_WORKERS hook workers run the summarizer at the same time."""
+
+    def setUp(self):
+        EnvTestCase.setUp(self)
+        os.environ.pop("NOTES_SYNC_MAX_WORKERS", None)
+        os.environ["NOTES_SYNC_SLOT_WAIT"] = "30"  # no worker thread outlives its test
+        for name, value in (("SLOT_POLL_SECONDS", 0.1), ("SLOT_POLL_JITTER", 0.05)):
+            patcher = mock.patch.object(nm, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.held = []
+        self.threads = []
+        # LIFO: the slots are released first, so a waiting worker can finish; every worker is
+        # joined before the environment patch ends, so none can reach the real state dir.
+        self.addCleanup(self.join_workers)
+        self.addCleanup(self.release_slots)
+
+    def join_workers(self):
+        for t in self.threads:
+            t.join(60)
+
+    def locks_dir(self):
+        d = os.path.join(self.state_dir, "locks")
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        return d
+
+    def hold_slots(self, count):
+        """Take the first `count` slot files the way running workers do."""
+        import fcntl
+
+        for i in range(count):
+            fd = os.open(
+                os.path.join(self.locks_dir(), "slot-%d.lock" % i),
+                os.O_CREAT | os.O_RDWR,
+                0o600,
+            )
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.held.append(fd)
+
+    def release_slots(self):
+        while self.held:
+            os.close(self.held.pop())
+
+    def slot_is_free(self, i):
+        import fcntl
+
+        fd = os.open(
+            os.path.join(self.locks_dir(), "slot-%d.lock" % i),
+            os.O_CREAT | os.O_RDWR,
+            0o600,
+        )
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        finally:
+            os.close(fd)  # closing also drops the lock just taken
+        return True
+
+    def start_worker(self, path, results, label):
+        t = threading.Thread(
+            target=lambda: results.__setitem__(
+                label, nm.main(["worker", path, "--cwd", self.proj])
+            )
+        )
+        t.daemon = True
+        t.start()
+        self.threads.append(t)
+        return t
+
+    def write_numbered(self, count):
+        return [
+            self.write_memory(
+                "w%d.md" % i, "---\nname: w%d\n---\nnote number %d\n" % (i, i)
+            )
+            for i in range(count)
+        ]
+
+    def vault_paths(self, count):
+        return ["Memory/Claude Code/Notes Skill/w%d.md" % i for i in range(count)]
+
+    def test_five_workers_never_run_more_than_two_summaries_at_once(self):
+        server = self.start_server()
+        self.write_token()
+        os.environ["NOTES_SYNC_MAX_WORKERS"] = "2"
+        os.environ["FAKE_CLAUDE_SLEEP"] = "1.5"
+        results = {}
+        threads = [
+            self.start_worker(p, results, i)
+            for i, p in enumerate(self.write_numbered(5))
+        ]
+        for t in threads:
+            t.join(90)
+        self.assertEqual(results, dict((i, 0) for i in range(5)))
+        self.assertEqual(
+            sorted(w["path"] for w in server.state.writes), self.vault_paths(5)
+        )
+        calls = self.claude_calls()
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(max_overlap(calls), 2)
+        log = self.sync_log()
+        self.assertEqual(log.count("OK mirrored"), 5)
+        self.assertEqual(log.count("INFO waiting for a worker slot (2 busy): "), 3)
+        self.assertNotIn("ERROR", log)
+        locks = sorted(n for n in os.listdir(self.locks_dir()) if n.startswith("slot-"))
+        self.assertEqual(locks, ["slot-0.lock", "slot-1.lock"])
+        self.assertTrue(self.slot_is_free(0) and self.slot_is_free(1))
+
+    def test_one_slot_makes_the_workers_run_one_after_the_other(self):
+        server = self.start_server()
+        self.write_token()
+        os.environ["NOTES_SYNC_MAX_WORKERS"] = "1"
+        os.environ["FAKE_CLAUDE_SLEEP"] = "0.5"
+        results = {}
+        threads = [
+            self.start_worker(p, results, i)
+            for i, p in enumerate(self.write_numbered(3))
+        ]
+        for t in threads:
+            t.join(60)
+        self.assertEqual(results, dict((i, 0) for i in range(3)))
+        self.assertEqual(
+            sorted(w["path"] for w in server.state.writes), self.vault_paths(3)
+        )
+        self.assertEqual(max_overlap(self.claude_calls()), 1)
+
+    def test_a_worker_superseded_while_it_waits_exits_without_calling_claude(self):
+        server = self.start_server()
+        self.write_token()
+        self.hold_slots(2)
+        path = self.write_memory("deb.md", "---\nname: deb\n---\nversion one\n")
+        results = {}
+        first = self.start_worker(path, results, "a")
+        self.assertTrue(
+            self.wait_for(
+                lambda: "INFO waiting for a worker slot (2 busy): deb.md"
+                in self.sync_log(),
+                10,
+            )
+        )
+        with open(path, "w") as f:
+            f.write("---\nname: deb\n---\nversion two\n")
+        second = self.start_worker(path, results, "b")
+        first.join(10)
+        self.assertFalse(first.is_alive())
+        self.assertEqual(results, {"a": 0})
+        self.assertIn("INFO superseded by a newer edit: deb.md", self.sync_log())
+        self.assertEqual(self.claude_calls(), [])
+        self.assertEqual(server.state.writes, [])
+        self.assertTrue(second.is_alive())  # the newest one still waits for a slot
+        self.release_slots()
+        second.join(30)
+        self.assertEqual(results, {"a": 0, "b": 0})
+        self.assertEqual(len(server.state.writes), 1)
+        self.assertIn("Catatan: version two", server.state.writes[0]["content"])
+        self.assertEqual(len(self.claude_calls()), 1)
+        self.assertEqual(self.sync_log().count("OK mirrored"), 1)
+
+    def test_a_worker_superseded_just_after_it_got_a_slot_releases_it(self):
+        server = self.start_server()
+        self.write_token()
+        path = self.write_memory("late.md", "---\nname: late\n---\nversion one\n")
+        key = nm._lock_key(os.path.realpath(path))
+        try_slot = nm._try_slot
+
+        def try_then_edit(limit):
+            slot, busy = try_slot(limit)
+            nm._bump_generation(key)  # a newer edit's worker starts at this moment
+            return slot, busy
+
+        # Another worker holds the lock of this vault path. A superseded worker must leave at
+        # once instead of queueing for that lock while it holds a slot.
+        vault_lock = os.path.join(
+            self.locks_dir(),
+            "vault-%s.lock" % nm._lock_key("Memory/Claude Code/Notes Skill/late.md"),
+        )
+        results = {}
+        with nm._FileLock(vault_lock), mock.patch.object(
+            nm, "_try_slot", try_then_edit
+        ):
+            worker = self.start_worker(path, results, "w")
+            worker.join(10)
+            self.assertFalse(worker.is_alive())
+        self.assertEqual(results, {"w": 0})
+        self.assertIn("INFO superseded by a newer edit: late.md", self.sync_log())
+        self.assertEqual(self.claude_calls(), [])
+        self.assertEqual(server.state.writes, [])
+        self.assertTrue(self.slot_is_free(0))
+
+    def test_a_worker_that_finds_no_slot_in_time_gives_up_without_a_write(self):
+        server = self.start_server()
+        self.write_token()
+        self.hold_slots(2)
+        os.environ["NOTES_SYNC_SLOT_WAIT"] = "0.5"
+        path = self.write_memory()
+        started = time.monotonic()
+        code, out, err = self.run_cli(["worker", path, "--cwd", self.proj])
+        elapsed = time.monotonic() - started
+        self.assertEqual((code, out, err), (0, "", ""))
+        self.assertGreaterEqual(elapsed, 0.5)
+        self.assertLess(elapsed, 10)
+        log = self.sync_log()
+        rel = "sample-design-preferences.md"
+        self.assertEqual(
+            log.count("INFO waiting for a worker slot (2 busy): " + rel), 1
+        )
+        self.assertEqual(log.count("WARN slot wait timed out: " + rel), 1)
+        self.assertNotIn("mirrored", log)
+        self.assertNotIn("ERROR", log)
+        self.assertEqual(self.claude_calls(), [])
+        self.assertEqual(server.state.writes, [])
+        self.assertEqual(server.state.requests, [])
+
+    def test_the_detached_worker_exits_zero_at_once_when_slot_wait_is_zero(self):
+        server = self.start_server()
+        self.write_token()
+        self.hold_slots(2)  # held by this process; the worker below is another one
+        os.environ["NOTES_SYNC_SLOT_WAIT"] = "0"
+        proc = subprocess.run(
+            [sys.executable, SCRIPT, "worker", self.write_memory(), "--cwd", self.proj],
+            capture_output=True,
+            text=True,
+            env=dict(os.environ),
+            timeout=60,
+        )
+        self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, "", ""))
+        self.assertIn(
+            "WARN slot wait timed out: sample-design-preferences.md", self.sync_log()
+        )
+        self.assertEqual(self.claude_calls(), [])
+        self.assertEqual(server.state.writes, [])
+
+    def test_a_killed_process_leaves_no_stale_slot(self):
+        self.start_server()
+        self.write_token()
+        holder_code = (
+            "import fcntl, os, sys, time\n"
+            "for i in range(2):\n"
+            "    fd = os.open(os.path.join(sys.argv[1], 'slot-%d.lock' % i),\n"
+            "                 os.O_CREAT | os.O_RDWR, 0o600)\n"
+            "    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "print('held', flush=True)\n"
+            "time.sleep(120)\n"
+        )
+        holder = subprocess.Popen(
+            [sys.executable, "-c", holder_code, self.locks_dir()],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(holder.stdout.close)
+        self.addCleanup(holder.wait)
+        self.addCleanup(holder.kill)
+        self.assertEqual(holder.stdout.readline().strip(), "held")
+        self.assertFalse(self.slot_is_free(0) or self.slot_is_free(1))
+        holder.kill()
+        holder.wait(30)
+        log = self.run_worker(self.write_memory())
+        self.assertIn("OK mirrored " + EXPECTED_VAULT, log)
+        self.assertNotIn("waiting for a worker slot", log)
+
+    def test_the_limit_is_two_when_the_setting_is_missing_or_invalid(self):
+        os.environ.pop("NOTES_SYNC_MAX_WORKERS", None)
+        self.assertEqual(nm.DEFAULT_MAX_WORKERS, 2)
+        self.assertEqual(nm.max_workers(), 2)
+        for value in ("abc", "", " ", "2.5", "1e3", "nan", "two"):
+            os.environ["NOTES_SYNC_MAX_WORKERS"] = value
+            self.assertEqual(nm.max_workers(), 2, repr(value))
+        for value, want in (("1", 1), ("3", 3), (" 4 ", 4), ("0", 1), ("-5", 1)):
+            os.environ["NOTES_SYNC_MAX_WORKERS"] = value
+            self.assertEqual(nm.max_workers(), want, repr(value))
+
+    def test_the_wait_is_an_hour_when_the_setting_is_missing_or_invalid(self):
+        os.environ.pop("NOTES_SYNC_SLOT_WAIT", None)
+        self.assertEqual(nm.slot_wait_seconds(), 3600.0)
+        for value in ("abc", "", " ", "nan", "an hour"):
+            os.environ["NOTES_SYNC_SLOT_WAIT"] = value
+            self.assertEqual(nm.slot_wait_seconds(), 3600.0, repr(value))
+        for value, want in (("90", 90.0), ("0.5", 0.5), ("0", 0.0), ("-1", 0.0)):
+            os.environ["NOTES_SYNC_SLOT_WAIT"] = value
+            self.assertEqual(nm.slot_wait_seconds(), want, repr(value))
+
+    def test_an_invalid_limit_acts_as_two_slots_and_a_larger_one_opens_a_third(self):
+        server = self.start_server()
+        self.write_token()
+        self.hold_slots(2)
+        os.environ["NOTES_SYNC_SLOT_WAIT"] = "0"
+        os.environ["NOTES_SYNC_MAX_WORKERS"] = "many"
+        log = self.run_worker(self.write_memory())
+        self.assertIn("INFO waiting for a worker slot (2 busy): ", log)
+        self.assertIn("WARN slot wait timed out: ", log)
+        self.assertEqual(server.state.writes, [])
+        os.environ["NOTES_SYNC_MAX_WORKERS"] = "3"
+        log = self.run_worker(self.write_memory())
+        self.assertIn("OK mirrored " + EXPECTED_VAULT, log)
+        self.assertEqual(len(server.state.writes), 1)
+
+    def test_push_and_sync_all_do_not_use_the_worker_slots(self):
+        server = self.start_server()
+        self.write_token()
+        self.hold_slots(2)
+        os.environ["NOTES_SYNC_SLOT_WAIT"] = "0"
+        path = self.write_memory()
+        code, out, err = self.run_cli(["push", path])
+        self.assertEqual(code, 0, out + err)
+        code, out, err = self.run_cli(["sync-all", "--jobs", "1"])
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(len(server.state.writes), 2)
+        self.assertNotIn("worker slot", self.sync_log())
+
+
 # --------------------------------------------------------------------------- sync-all with parallel jobs
 
 
