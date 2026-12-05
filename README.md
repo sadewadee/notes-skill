@@ -44,6 +44,27 @@ Or inside Claude Code: `/plugin marketplace add sadewadee/notes-skill` then `/pl
 
 The skills need the notes MCP tools (`vault_read`, `vault_patch`, `search_query`, ...) to be connected in the session, through the claude.ai "notes" connector or any MCP server that exposes the same vault.
 
+### Auto-update
+
+Claude Code updates plugins from the marketplaces that have auto-update turned on. Turn it on in `/plugin`: Marketplaces, `notes-skill`, Enable auto-update. Or add the marketplace to `~/.claude/settings.json` with the flag set:
+
+```json
+{
+  "extraKnownMarketplaces": {
+    "notes-skill": {
+      "source": { "source": "github", "repo": "sadewadee/notes-skill" },
+      "autoUpdate": true
+    }
+  }
+}
+```
+
+Updates are picked up when Claude Code starts, so restart it to apply one. Claude Code only detects a new version when `version` in `.claude-plugin/plugin.json` (and in the entry of `.claude-plugin/marketplace.json`) changes, so every release must bump both.
+
+### Local development
+
+To try a working copy, start Claude Code with `claude --plugin-dir <path-to-your-clone>` instead of installing the clone from a folder marketplace. That way the installed, auto-updating copy and the development copy do not both run the hook.
+
 ## Memory sync hook
 
 The hook does not go through Claude's MCP connection. It calls the notes MCP endpoint directly, so it needs two things, once each: the endpoint URL and its own OAuth login.
@@ -83,12 +104,15 @@ What it syncs:
 The vault gets a clean Indonesian summary of each memory, not the raw file. Claude Haiku writes it through a headless `claude -p` call, in the background:
 
 1. **Hook (fast).** After a write or edit of a memory file, the hook reads only the head of the file (for the `name`), checks that an endpoint is configured and that the script is logged in, starts a detached worker process and returns in a few milliseconds. It adds this note to the conversation: `Memory file queued for Haiku summary and sync to the notes vault at <vault path>.` If the endpoint is not configured or the script is not logged in, no worker starts and the note says so. The hook never blocks Claude and never waits for Haiku.
-2. **Debounce.** The worker waits 8 seconds. Every worker takes a generation number for its file; when several workers were started by rapid successive edits of the same file, only the newest one goes on and the older ones exit. The survivor also takes a lock per vault path (`~/.config/notes-skill/locks/`), so two Haiku calls never write the same note at once.
-3. **Summary.** The worker runs `claude -p --model haiku --tools "" --strict-mcp-config --no-session-persistence --disable-slash-commands --output-format text` with the summarizer rules as the system prompt and the memory file on stdin. It runs in the state directory (`~/.config/notes-skill`), so no project `CLAUDE.md` is read, and with `NOTES_SYNC_CHILD=1` in its environment. A plugin hook that loads inside that child session sees the variable and does nothing, so there is no recursion. Haiku returns one JSON object: a one-sentence `summary` and a markdown `body` with the sections `## Ringkasan` plus `## Detail`, `## Keputusan & alasan`, `## Pelajaran & gotcha` or `## Preferensi kerja user`, according to the memory type. Rules in the prompt: Indonesian, keep facts, numbers, dates and reasons, leave secrets out, describe IPs, domains, emails, ids, account names and paths generically ("server staging", "akun rilis"), keep `[[wikilinks]]` verbatim, no em-dash, no invented facts. The raw text goes to Haiku even when the source file would trip the secret gate: Haiku is the same provider that already saw it in the session, and what must be clean is the output.
-4. **Safety net on the output.** The secret gate and the redaction below run on Haiku's summary and body, never on the raw file. If anything trips the gate, the note is blocked and nothing is written. Otherwise the redaction replaces any IP, email, domain, URL, absolute path, id or account name that is left (account names are the local username plus the terms you list, see [Redaction](#redaction)).
-5. **Write.** The script renders the frontmatter itself and writes the note under `# <name>`. If Haiku fails or returns nothing usable (invalid JSON, empty fields, a failing exit), the call is retried once; after that nothing is written. There is no fallback to the raw body.
+2. **Debounce.** The worker waits 8 seconds. Every worker takes a generation number for its file; when several workers were started by rapid successive edits of the same file, only the newest one goes on and the older ones exit.
+3. **Worker slot.** Every summary is a full `claude -p` process, and the debounce only merges edits of the same file, so a burst of different memory files, or several Claude Code sessions writing memories at once, would start one process per file. The surviving worker therefore takes one of `NOTES_SYNC_MAX_WORKERS` slots (default 2), shared by every session on the machine: the lock files `slot-0.lock`, `slot-1.lock`, ... in `~/.config/notes-skill/locks/`. A worker that finds no free slot waits and looks again about every 2 seconds. While it waits it is a sleeping Python process and runs no `claude`. It exits when a newer edit of its file has taken over. After `NOTES_SYNC_SLOT_WAIT` seconds (default 3600) it logs `WARN slot wait timed out: <path>` and exits without syncing; the next edit of that file, `push` or `sync-all` catches it up. The operating system frees a slot when its process ends, even when the process crashes, so there is nothing to clean up. With a slot in hand the worker checks once more that no newer edit has arrived, then takes a lock per vault path, so two Haiku calls never write the same note at once.
 
-The worker reports to `~/.config/notes-skill/sync.log` only (status, category and path, never content): `OK mirrored <vault path>`, `WARN blocked <path>: contains <category>`, `ERROR sync failed: <reason> -> <vault path>`, `INFO superseded by a newer edit: <path>`. A failed or blocked sync is therefore not reported in the conversation; check the log, and fix the cause (a login, a secret in the summary) before running `push <file>`. One Haiku call takes about 25 to 35 seconds.
+   `push` does not use the slots, and neither does `sync-all`: its `--jobs` (default 3) is a limit of its own. A running `sync-all` therefore adds to the hook workers. With the defaults, up to 2 hook workers plus 3 jobs can run `claude` at the same time.
+4. **Summary.** The worker runs `claude -p --model haiku --tools "" --strict-mcp-config --no-session-persistence --disable-slash-commands --output-format text` with the summarizer rules as the system prompt and the memory file on stdin. It runs in the state directory (`~/.config/notes-skill`), so no project `CLAUDE.md` is read, and with `NOTES_SYNC_CHILD=1` in its environment. A plugin hook that loads inside that child session sees the variable and does nothing, so there is no recursion. Haiku returns one JSON object: a one-sentence `summary` and a markdown `body` with the sections `## Ringkasan` plus `## Detail`, `## Keputusan & alasan`, `## Pelajaran & gotcha` or `## Preferensi kerja user`, according to the memory type. Rules in the prompt: Indonesian, keep facts, numbers, dates and reasons, leave secrets out, describe IPs, domains, emails, ids, account names and paths generically ("server staging", "akun rilis"), keep `[[wikilinks]]` verbatim, no em-dash, no invented facts. The raw text goes to Haiku even when the source file would trip the secret gate: Haiku is the same provider that already saw it in the session, and what must be clean is the output.
+5. **Safety net on the output.** The secret gate and the redaction below run on Haiku's summary and body, never on the raw file. If anything trips the gate, the note is blocked and nothing is written. Otherwise the redaction replaces any IP, email, domain, URL, absolute path, id or account name that is left (account names are the local username plus the terms you list, see [Redaction](#redaction)).
+6. **Write.** The script renders the frontmatter itself and writes the note under `# <name>`. If Haiku fails or returns nothing usable (invalid JSON, empty fields, a failing exit), the call is retried once; after that nothing is written. There is no fallback to the raw body.
+
+The worker reports to `~/.config/notes-skill/sync.log` only (status, category and path, never content): `OK mirrored <vault path>`, `WARN blocked <path>: contains <category>`, `ERROR sync failed: <reason> -> <vault path>`, `INFO superseded by a newer edit: <path>`, `INFO waiting for a worker slot (<n> busy): <path>` (once, when a worker starts to wait), `WARN slot wait timed out: <path>`. A failed or blocked sync is therefore not reported in the conversation; check the log, and fix the cause (a login, a secret in the summary) before running `push <file>`. One Haiku call takes about 25 to 35 seconds.
 
 The note frontmatter is rendered by the script: `type: memory`, `project`, `category: claude-code-memory`, `memory_type`, `source`, `redacted: true`, `summarized_by: <model>`, `tags`, `aliases`, `summary`, `updated`. `aliases: ["<file stem>"]` is added only when the file stem differs from `<name>`, so older links by file stem still show up in Obsidian search. `redacted: true` is on every note and says that the content went through the redaction stage below. The file is read from disk when the worker runs, so the vault holds the version from the last edit.
 
@@ -99,6 +123,8 @@ Environment variables for the summarizer:
 | `NOTES_SYNC_MODEL` | `haiku` | Model passed to `claude --model`; also written to `summarized_by`. |
 | `NOTES_SYNC_CLAUDE_BIN` | search | Path of the `claude` executable. Without it the script uses `PATH`, then `~/.local/bin/claude`, `~/.claude/local/claude`, `/opt/homebrew/bin/claude` and `/usr/local/bin/claude`, because hooks can run with a minimal `PATH`. |
 | `NOTES_SYNC_DEBOUNCE` | `8` | Seconds a worker waits for further edits of the same file. |
+| `NOTES_SYNC_MAX_WORKERS` | `2` | Most hook workers that run a summary at the same time, counted over every Claude Code session on the machine. Each summary is a full `claude -p` process, so the cap keeps a burst of memory writes from starting one per file. Minimum 1; a value that is not a whole number falls back to 2. The other workers wait for a free slot. `sync-all` is not counted, see [How a memory is mirrored](#how-a-memory-is-mirrored). |
+| `NOTES_SYNC_SLOT_WAIT` | `3600` | Seconds a worker waits for a free slot. After that it logs `WARN slot wait timed out: <path>` and exits without syncing. `0` means do not wait. A value that is not a number falls back to 3600. |
 | `NOTES_SYNC_CHILD` | unset | Set to `1` by the script in the summarizer's environment. A hook that sees it exits without doing anything. |
 | `NOTES_SYNC_REDACT_TERMS` | unset | Comma-separated account names or handles to replace with `[akun]`. Merged with the local username and with `redact-terms.txt`. |
 

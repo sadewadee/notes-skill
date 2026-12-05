@@ -8,7 +8,8 @@ worker and returns at once.
 Subcommands:
   hook                PostToolUse handler (reads the hook JSON from stdin); queues a background worker
   worker <file> [--cwd DIR]
-                      internal: the detached worker the hook starts (debounce, Haiku summary, write)
+                      internal: the detached worker the hook starts (debounce, wait for a free
+                      worker slot, Haiku summary, write)
   login               one-time OAuth 2.1 login (authorization code + PKCE)
   status              show login state and token expiry (no secrets)
   push <file>         summarize and mirror one memory file now (synchronous)
@@ -44,6 +45,10 @@ Environment:
   NOTES_SYNC_MODEL       summarizer model passed to `claude --model` (default haiku)
   NOTES_SYNC_CLAUDE_BIN  path of the claude executable (default: PATH, then the usual install dirs)
   NOTES_SYNC_DEBOUNCE    seconds a worker waits for further edits of the same file (default 8)
+  NOTES_SYNC_MAX_WORKERS
+                         most hook workers that run a summary at the same time, over every Claude
+                         Code session on the machine (default 2, minimum 1); the others wait
+  NOTES_SYNC_SLOT_WAIT   seconds a worker waits for a free slot before it gives up (default 3600)
   NOTES_SYNC_CHILD       set to 1 in the summarizer's environment; a hook that sees it does nothing
   NOTES_SYNC_REDACT_TERMS
                          comma-separated account names / handles to replace with [akun]; merged with
@@ -77,6 +82,10 @@ SCRIPT_PATH = os.path.abspath(__file__)
 DEFAULT_MODEL = "haiku"
 SUMMARIZE_TIMEOUT = 180  # seconds for one `claude -p` call
 DEBOUNCE_SECONDS = 8.0  # how long a worker waits for further edits of the same file
+DEFAULT_MAX_WORKERS = 2  # hook workers that summarize at the same time, machine-wide
+SLOT_WAIT_SECONDS = 3600.0  # how long a worker waits for a free slot before it gives up
+SLOT_POLL_SECONDS = 2.0  # pause between two looks at the slots (plus jitter)
+SLOT_POLL_JITTER = 0.5  # up to this many seconds added to each pause
 DEFAULT_JOBS = 3  # concurrent Haiku calls in sync-all
 HEAD_BYTES = 16384  # the hook reads this much of a memory file: enough for its frontmatter
 CHILD_ENV = "NOTES_SYNC_CHILD"
@@ -2042,6 +2051,27 @@ def debounce_seconds():
         return DEBOUNCE_SECONDS
 
 
+def max_workers():
+    """How many hook workers may run the summarizer at once, over all sessions: at least 1."""
+    try:
+        return max(
+            1, int(os.environ.get("NOTES_SYNC_MAX_WORKERS", DEFAULT_MAX_WORKERS))
+        )
+    except ValueError:
+        return DEFAULT_MAX_WORKERS
+
+
+def slot_wait_seconds():
+    """How long a worker waits for a free slot: 0 or more, the default when the value is not a number."""
+    import math
+
+    try:
+        wait = float(os.environ.get("NOTES_SYNC_SLOT_WAIT", SLOT_WAIT_SECONDS))
+    except ValueError:
+        return SLOT_WAIT_SECONDS
+    return SLOT_WAIT_SECONDS if math.isnan(wait) else max(0.0, wait)
+
+
 def _locks_dir():
     d = os.path.join(ensure_home(), "locks")
     os.makedirs(d, mode=0o700, exist_ok=True)
@@ -2076,13 +2106,97 @@ def _current_generation(key):
         return _read_generation(key)
 
 
+class _Slot(object):
+    """A held worker slot. Releasing it, or the end of the process, frees the slot."""
+
+    def __init__(self, fd):
+        self.fd = fd  # None when locking is unavailable and nothing is held
+
+    def release(self):
+        if self.fd is not None:
+            os.close(self.fd)  # closing the file drops its flock
+            self.fd = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+        return False
+
+
+def _try_slot(limit):
+    """Look at the `limit` slots once, in order. Returns (slot, busy_count).
+
+    A slot is an exclusive non-blocking flock on <state dir>/locks/slot-<i>.lock. The kernel drops
+    it when the worker exits or dies, so a crash leaves no stale slot behind. The slot is None when
+    all of them are busy. Without fcntl, or when the lock files cannot be used, the cap cannot be
+    enforced and the worker goes on with a slot that holds nothing: the cap saves resources, it
+    does not protect the vault.
+    """
+    busy = 0
+    try:
+        import fcntl
+
+        locks = _locks_dir()
+        for i in range(limit):
+            fd = os.open(
+                os.path.join(locks, "slot-%d.lock" % i), os.O_CREAT | os.O_RDWR, 0o600
+            )
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                busy += 1
+                continue
+            except OSError:
+                os.close(fd)
+                raise
+            return _Slot(fd), busy
+    except (ImportError, OSError):
+        return _Slot(None), busy
+    return None, busy
+
+
+def _acquire_slot(rel, still_current):
+    """Wait for a free worker slot. Returns (slot, None), or (None, "superseded" or "timeout").
+
+    A waiting worker is a sleeping Python process: it holds no `claude` process. It looks at the
+    slots every SLOT_POLL_SECONDS plus a little jitter, so that waiting workers do not all wake at
+    once, and gives up when a newer edit of its file has taken over or NOTES_SYNC_SLOT_WAIT has
+    passed. It logs once, when it starts to wait.
+    """
+    import random
+
+    limit = max_workers()
+    deadline = time.monotonic() + slot_wait_seconds()
+    announced = False
+    while True:
+        slot, busy = _try_slot(limit)
+        if slot is not None:
+            return slot, None
+        if not announced:
+            log("INFO", "waiting for a worker slot (%d busy): %s" % (busy, rel))
+            announced = True
+        if not still_current():
+            return None, "superseded"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, "timeout"
+        pause = SLOT_POLL_SECONDS + random.uniform(0, SLOT_POLL_JITTER)
+        time.sleep(min(pause, remaining))
+
+
 def cmd_worker(path, cwd=None):
     """The detached worker: wait for further edits, then summarize and write the newest version.
 
     Every worker takes a generation number for its file. After the debounce wait only the worker
-    that still holds the newest generation goes on; older ones exit. The survivor takes the lock
-    of its vault path (one note is written at a time), checks the generation once more, then runs
-    Haiku and the write. The result goes to sync.log only.
+    that still holds the newest generation goes on; older ones exit. The survivor waits for one of
+    NOTES_SYNC_MAX_WORKERS machine-wide slots (every summary is a full `claude -p` process), checks
+    the generation again, takes the lock of its vault path (one note is written at a time), checks
+    it once more, then runs Haiku and the write. A worker that finds no slot within
+    NOTES_SYNC_SLOT_WAIT seconds gives up; the next edit, `push` or `sync-all` catches the file up.
+    The result goes to sync.log only.
     """
     path = os.path.abspath(os.path.expanduser(path))
     ref = classify_memory_path(path)
@@ -2100,13 +2214,24 @@ def cmd_worker(path, cwd=None):
     if _current_generation(key) != mine:
         log("INFO", "superseded by a newer edit: %s" % ref.rel)
         return 0
-    with _FileLock(
-        os.path.join(_locks_dir(), "vault-%s.lock" % _lock_key(vault_path))
-    ):
+    slot, why = _acquire_slot(ref.rel, lambda: _current_generation(key) == mine)
+    if slot is None:
+        if why == "timeout":
+            log("WARN", "slot wait timed out: %s" % ref.rel)
+        else:
+            log("INFO", "superseded by a newer edit: %s" % ref.rel)
+        return 0
+    with slot:
         if _current_generation(key) != mine:
             log("INFO", "superseded by a newer edit: %s" % ref.rel)
             return 0
-        out = sync_file(path, ref, cwd, vault_path)
+        with _FileLock(
+            os.path.join(_locks_dir(), "vault-%s.lock" % _lock_key(vault_path))
+        ):
+            if _current_generation(key) != mine:
+                log("INFO", "superseded by a newer edit: %s" % ref.rel)
+                return 0
+            out = sync_file(path, ref, cwd, vault_path)
     log_outcome("mirrored", ref, out)
     return 1 if out.status == "failed" else 0
 
