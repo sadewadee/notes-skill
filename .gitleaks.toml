@@ -1,0 +1,10 @@
+# The secret gate tests need strings shaped like real tokens, keys and passwords.
+# Every value in tests/test_notes_mcp.py is synthetic, so that file is excluded from the scan.
+title = "notes-skill"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Synthetic fixtures of the secret gate tests"
+paths = ['''tests/test_notes_mcp\.py$''']
