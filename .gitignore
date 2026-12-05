@@ -1,0 +1,16 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# OS and editor
+.DS_Store
+.claude/
+
+# Local state of the sync script. It lives in ~/.config/notes-skill, never in the repository.
+token.json
+mcp-url.txt
+redact-terms.txt
+sync.log
+locks/
+.env
+.env.*
