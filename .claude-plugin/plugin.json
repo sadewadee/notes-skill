@@ -1,6 +1,6 @@
 {
   "name": "notes-skill",
-  "version": "1.1.2",
+  "version": "1.2.0",
   "description": "Obsidian second-brain skills (remembering-notes, analyzing-notes) plus a hook that mirrors every Claude Code auto-memory file to the notes MCP vault.",
   "author": {
     "name": "sadewadee"

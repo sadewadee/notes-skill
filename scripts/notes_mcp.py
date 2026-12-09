@@ -88,6 +88,9 @@ SLOT_POLL_SECONDS = 2.0  # pause between two looks at the slots (plus jitter)
 SLOT_POLL_JITTER = 0.5  # up to this many seconds added to each pause
 DEFAULT_JOBS = 3  # concurrent Haiku calls in sync-all
 HEAD_BYTES = 16384  # the hook reads this much of a memory file: enough for its frontmatter
+VALIDITY_VALUES = ("current", "superseded", "historical")
+# A vault_read of a note that does not exist fails with a message like "File not found: <path>".
+_NOT_FOUND_RE = re.compile(r"not found|does not exist|no such file|enoent|\b404\b", re.I)
 CHILD_ENV = "NOTES_SYNC_CHILD"
 # Where `claude` lives when it is not on PATH (hooks can run with a minimal PATH), in search order.
 CLAUDE_FALLBACK_PATHS = (
@@ -605,6 +608,73 @@ def render_memory(meta, body, stem, project, today, counts=None, summarized_by=N
     if not _H1_RE.match(first):
         out += "# " + name + "\n\n"
     return out + body.rstrip("\n") + "\n"
+
+
+# --------------------------------------------------------------------------- validity fields
+#
+# Every note under Memory/ says when its facts started to hold (`valid_from`) and whether they
+# still do (`validity`: current, superseded or historical; superseded notes also carry
+# `superseded_by` and `valid_until`). The mirror rewrites a whole note on every sync, so these
+# fields are not rendered by render_memory: they are added when the note is written, from the
+# note that is already in the vault. A value set there, by hand or by the remembering-notes skill,
+# is carried over; a note that is new gets `valid_from` from the date the memory file was created.
+
+
+def _is_iso_date(value):
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value or ""):
+        return False
+    try:
+        time.strptime(value, "%Y-%m-%d")
+    except ValueError:
+        return False
+    return True
+
+
+def memory_source_date(path):
+    """YYYY-MM-DD the memory file was created (its mtime where the system keeps no creation time)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    stamp = getattr(st, "st_birthtime", None) or st.st_mtime
+    return time.strftime("%Y-%m-%d", time.localtime(stamp))
+
+
+def temporal_fields(existing, source_date, today):
+    """The frontmatter lines for the validity fields of a note.
+
+    existing is the text of the note that is already in the vault, or None.
+    """
+    old = parse_frontmatter(existing)[0] if existing else {}
+    valid_from = _as_str(old.get("valid_from"))
+    if not _is_iso_date(valid_from):
+        valid_from = source_date if _is_iso_date(source_date) else today
+    valid_from = min(valid_from, today)
+    validity = _as_str(old.get("validity"))
+    if validity not in VALIDITY_VALUES:
+        validity = "current"
+    lines = ["valid_from: " + valid_from, "validity: " + validity]
+    if validity == "superseded":
+        superseded_by = _as_str(old.get("superseded_by"))
+        valid_until = _as_str(old.get("valid_until"))
+        if superseded_by:
+            lines.append("superseded_by: " + _yaml_quote(superseded_by))
+        if _is_iso_date(valid_until):
+            lines.append("valid_until: " + valid_until)
+    return lines
+
+
+def apply_temporal(content, existing, source_date, today):
+    """Insert the validity fields into a rendered note, right after `updated`."""
+    lines = content.split("\n")
+    end = lines.index("---", 1)
+    at = end
+    for i in range(1, end):
+        if lines[i].startswith("updated:"):
+            at = i + 1
+            break
+    lines[at:at] = temporal_fields(existing, source_date, today)
+    return "\n".join(lines)
 
 
 # --------------------------------------------------------------------------- secret gate
@@ -1381,8 +1451,8 @@ def _post_rpc(
     return resp_headers, msg
 
 
-def mcp_vault_write(url, token, vault_path, content, budget):
-    """initialize -> notifications/initialized -> tools/call vault_write."""
+def _mcp_open(url, token, budget):
+    """initialize -> notifications/initialized. Returns (session id, negotiated protocol version)."""
     resp_headers, msg = _post_rpc(
         url,
         token,
@@ -1410,32 +1480,77 @@ def mcp_vault_write(url, token, vault_path, content, budget):
         protocol,
         expect_response=False,
     )
+    return session_id, protocol
+
+
+def _mcp_tool(url, token, budget, session_id, protocol, rpc_id, name, arguments):
+    """tools/call on an open session. Returns (isError, text of the result)."""
     _, msg = _post_rpc(
         url,
         token,
         {
             "jsonrpc": "2.0",
-            "id": 2,
+            "id": rpc_id,
             "method": "tools/call",
-            "params": {
-                "name": "vault_write",
-                "arguments": {"path": vault_path, "content": content},
-            },
+            "params": {"name": name, "arguments": arguments},
         },
         budget,
         session_id,
         protocol,
     )
     result = msg.get("result") if isinstance(msg.get("result"), dict) else {}
-    if result.get("isError"):
-        texts = [
-            c.get("text", "")
-            for c in result.get("content") or []
-            if isinstance(c, dict)
-        ]
-        raise ServerError(
-            "vault_write failed: %s" % (short(" ".join(texts), 150) or "no detail")
+    texts = [
+        c.get("text", "")
+        for c in result.get("content") or []
+        if isinstance(c, dict) and isinstance(c.get("text"), str)
+    ]
+    return bool(result.get("isError")), "\n".join(texts)
+
+
+def _mcp_read_note(url, token, budget, session_id, protocol, vault_path):
+    """vault_read one note. Returns (content, version), or (None, None) when the note does not exist.
+
+    Any other failure raises ServerError: writing without knowing what is there would drop the
+    validity fields of a note that already exists.
+    """
+    is_error, text = _mcp_tool(
+        url, token, budget, session_id, protocol, 2, "vault_read", {"path": vault_path}
+    )
+    if is_error:
+        if _NOT_FOUND_RE.search(text):
+            return None, None
+        raise ServerError("vault_read failed: %s" % (short(text, 150) or "no detail"))
+    data = _json_or_none(text.encode("utf-8"))
+    if data is None or not isinstance(data.get("content"), str):
+        raise ServerError("vault_read returned an unexpected response")
+    version = data.get("version")
+    return data["content"], version if isinstance(version, str) and version else None
+
+
+def mcp_vault_write(url, token, vault_path, content, budget):
+    """Write one note over one MCP session.
+
+    content is the note text, or a function that gets the text of the note that is already in the
+    vault (None when there is none) and returns the text to write. The function form reads the
+    note first and writes with `ifMatch`, so a note that changed in between is not overwritten.
+    """
+    session_id, protocol = _mcp_open(url, token, budget)
+    arguments = {"path": vault_path}
+    rpc_id = 2
+    if callable(content):
+        existing, version = _mcp_read_note(
+            url, token, budget, session_id, protocol, vault_path
         )
+        content = content(existing)
+        if version:
+            arguments["ifMatch"] = version
+        rpc_id = 3
+    arguments["content"] = content
+    is_error, text = _mcp_tool(
+        url, token, budget, session_id, protocol, rpc_id, "vault_write", arguments
+    )
+    if is_error:
+        raise ServerError("vault_write failed: %s" % (short(text, 150) or "no detail"))
 
 
 # --------------------------------------------------------------------------- token storage
@@ -1581,7 +1696,11 @@ def refresh_access_token(stale, budget):
 
 
 def vault_write_with_auth(vault_path, content):
-    """Write one note to the vault. Refreshes an expired token, and on a 401 refreshes once and retries."""
+    """Write one note to the vault. Refreshes an expired token, and on a 401 refreshes once and retries.
+
+    content is the note text, or a function of the note that is already in the vault (see
+    mcp_vault_write); the function can run twice when the first attempt is rejected with a 401.
+    """
     url = require_mcp_url()
     tok = load_token()
     if not tok:
@@ -1634,6 +1753,7 @@ Rules:
 - Leave out every secret completely: passwords, API keys, tokens, private keys, credentials inside connection strings. Do not repeat part of a secret and do not write a placeholder that looks like one.
 - Replace IP addresses, domains, host names, URLs, email addresses, account, project, chat and resource IDs, UUIDs, absolute file paths, user names, account names and handles (for example GitHub or cloud accounts, repository owners) with a generic description, for example "server staging", "akun rilis", "akun kedua", "domain produksi", "folder proyek".
 - Keep [[wikilinks]] exactly as written, brackets and text unchanged, so that links between memories keep working.
+- Keep inline date fields such as [since:: 2026-11-14] and [superseded:: 2026-12-05] exactly as written, at the end of the sentence or bullet they belong to. Never add one that the memory does not have.
 - If the memory has nothing to summarize, use the summary "Memori tanpa isi yang bisa diringkas." and a body with "## Ringkasan" and one sentence that says so.
 """
 
@@ -1912,7 +2032,12 @@ def sync_file(path, ref, cwd=None, vault_hint=None):
             return SyncOutcome(
                 "blocked", vault_path, note.category, False, note.input_category
             )
-        vault_write_with_auth(vault_path, note.content)
+        source_date = memory_source_date(path)
+        today = time.strftime("%Y-%m-%d")
+        vault_write_with_auth(
+            vault_path,
+            lambda existing: apply_temporal(note.content, existing, source_date, today),
+        )
     except OSError as e:
         return SyncOutcome(
             "failed", vault_path, "cannot read memory file: %s" % short(e), False, None
