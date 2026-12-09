@@ -38,6 +38,10 @@ class FakeState(object):
         self.valid_tokens = {"at-valid"}
         self.requests = []  # every POST /mcp: dict(headers, body)
         self.writes = []  # vault_write arguments
+        self.files = {}  # vault path -> note text that vault_read returns
+        self.versions = {}  # vault path -> version token that vault_read returns
+        self.read_error = None  # message that makes every vault_read fail
+        self.reads = []  # vault paths that were read
         self.sse = False
         self.tool_error = False
         self.rpc_error = False
@@ -176,6 +180,28 @@ class FakeHandler(BaseHTTPRequestHandler):
                     }
                 )
             params = msg["params"]
+            if params["name"] == "vault_read":
+                path = params["arguments"]["path"]
+                st.reads.append(path)
+                if st.read_error:
+                    text, is_error = st.read_error, True
+                elif path in st.files:
+                    note = {"path": path, "content": st.files[path]}
+                    if path in st.versions:
+                        note["version"] = st.versions[path]
+                    text, is_error = json.dumps(note), False
+                else:
+                    text, is_error = "File not found: " + path, True
+                return self._rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": {
+                            "content": [{"type": "text", "text": text}],
+                            "isError": is_error,
+                        },
+                    }
+                )
             if params["name"] == "vault_write" and not st.tool_error:
                 st.writes.append(params["arguments"])
             text = "boom: write rejected" if st.tool_error else "written"
@@ -1040,8 +1066,21 @@ QUEUED = "Memory file queued for Haiku summary and sync to the notes vault at %s
 QUEUED_NO_PATH = "Memory file queued for Haiku summary and sync to the notes vault."
 
 
-def expected_note(summary_line, body, memory_type="feedback", name="sample-design-preferences"):
-    """The vault note for MEMORY_TEXT when the fake claude answers with its default summary."""
+def expected_note(
+    summary_line,
+    body,
+    memory_type="feedback",
+    name="sample-design-preferences",
+    written=True,
+):
+    """The vault note for MEMORY_TEXT when the fake claude answers with its default summary.
+
+    written=True is the note as it lands in the vault: the memory file is created during the
+    test, so a note that is new gets today as `valid_from`. written=False is the note as the
+    summary pipeline renders it, before the validity fields are added at write time.
+    """
+    today = time.strftime("%Y-%m-%d")
+    validity = "valid_from: %s\nvalidity: current\n" % today if written else ""
     return (
         "---\n"
         "type: memory\n"
@@ -1054,10 +1093,11 @@ def expected_note(summary_line, body, memory_type="feedback", name="sample-desig
         "tags: [memory, memory/claude-code]\n"
         'summary: "%s"\n'
         "updated: %s\n"
+        "%s"
         "---\n"
         "# %s\n"
         "\n"
-        "%s" % (memory_type, summary_line, time.strftime("%Y-%m-%d"), name, body)
+        "%s" % (memory_type, summary_line, today, validity, name, body)
     )
 
 
@@ -1108,7 +1148,7 @@ class HookSyncTests(EnvTestCase):
         reqs = server.state.requests
         self.assertEqual(
             [r["body"].get("method") for r in reqs],
-            ["initialize", "notifications/initialized", "tools/call"],
+            ["initialize", "notifications/initialized", "tools/call", "tools/call"],
         )
         self.assertTrue(
             all(r["headers"]["authorization"] == "Bearer at-valid" for r in reqs)
@@ -1121,7 +1161,8 @@ class HookSyncTests(EnvTestCase):
         for r in reqs[1:]:
             self.assertEqual(r["headers"]["mcp-session-id"], SESSION_ID)
             self.assertEqual(r["headers"]["mcp-protocol-version"], NEGOTIATED_PROTOCOL)
-        self.assertEqual(reqs[2]["body"]["params"]["name"], "vault_write")
+        self.assertEqual(reqs[2]["body"]["params"]["name"], "vault_read")
+        self.assertEqual(reqs[3]["body"]["params"]["name"], "vault_write")
         info = reqs[0]["body"]["params"]["clientInfo"]
         self.assertEqual(set(info), {"name", "version"})
 
@@ -1405,6 +1446,206 @@ class AuthPathTests(EnvTestCase):
         self.assertEqual(
             stat.S_IMODE(os.stat(os.path.join(self.state_dir, "sync.log")).st_mode),
             0o600,
+        )
+
+
+# --------------------------------------------------------------------------- validity fields
+
+
+SUPERSEDED_NOTE = (
+    "---\n"
+    "type: memory\n"
+    "project: Notes Skill\n"
+    "updated: 2026-11-30\n"
+    "valid_from: 2026-03-02\n"
+    "validity: superseded\n"
+    'superseded_by: "[[Newer note]]"\n'
+    "valid_until: 2026-05-01\n"
+    "---\n"
+    "# sample-design-preferences\n"
+    "\n"
+    "Old body.\n"
+)
+
+
+class TemporalFieldsTests(unittest.TestCase):
+    TODAY = "2026-12-09"
+
+    def lines(self, existing, source_date="2026-10-02"):
+        return nm.temporal_fields(existing, source_date, self.TODAY)
+
+    def test_a_new_note_starts_current_on_the_date_the_memory_file_was_created(self):
+        self.assertEqual(
+            self.lines(None), ["valid_from: 2026-10-02", "validity: current"]
+        )
+
+    def test_without_a_usable_source_date_a_new_note_starts_today(self):
+        for source in (None, "", "not a date", "2026-13-45"):
+            with self.subTest(source=source):
+                self.assertEqual(
+                    self.lines(None, source),
+                    ["valid_from: 2026-12-09", "validity: current"],
+                )
+
+    def test_an_existing_note_keeps_its_fields(self):
+        self.assertEqual(
+            self.lines(SUPERSEDED_NOTE),
+            [
+                "valid_from: 2026-03-02",
+                "validity: superseded",
+                'superseded_by: "[[Newer note]]"',
+                "valid_until: 2026-05-01",
+            ],
+        )
+
+    def test_historical_is_carried_and_needs_no_other_field(self):
+        note = "---\nvalid_from: 2026-04-01\nvalidity: historical\n---\nbody\n"
+        self.assertEqual(
+            self.lines(note), ["valid_from: 2026-04-01", "validity: historical"]
+        )
+
+    def test_superseded_by_and_valid_until_are_dropped_unless_the_note_is_superseded(self):
+        note = (
+            "---\nvalid_from: 2026-04-01\nvalidity: current\n"
+            'superseded_by: "[[X]]"\nvalid_until: 2026-05-01\n---\nbody\n'
+        )
+        self.assertEqual(
+            self.lines(note), ["valid_from: 2026-04-01", "validity: current"]
+        )
+
+    def test_unusable_values_fall_back_to_the_defaults(self):
+        note = "---\nvalid_from: sometime\nvalidity: maybe\n---\nbody\n"
+        self.assertEqual(
+            self.lines(note), ["valid_from: 2026-10-02", "validity: current"]
+        )
+
+    def test_a_valid_from_in_the_future_is_clamped_to_today(self):
+        note = "---\nvalid_from: 2027-01-01\nvalidity: current\n---\nbody\n"
+        self.assertEqual(
+            self.lines(note), ["valid_from: 2026-12-09", "validity: current"]
+        )
+
+    def test_an_existing_note_without_the_fields_gets_the_defaults(self):
+        note = "---\ntype: memory\nupdated: 2026-11-30\n---\nbody\n"
+        self.assertEqual(
+            self.lines(note), ["valid_from: 2026-10-02", "validity: current"]
+        )
+
+    def test_the_fields_go_right_after_updated(self):
+        rendered = "---\ntype: memory\nupdated: 2026-12-09\n---\n# Title\n\nBody\n"
+        out = nm.apply_temporal(rendered, None, "2026-10-02", self.TODAY)
+        self.assertEqual(
+            out,
+            "---\ntype: memory\nupdated: 2026-12-09\n"
+            "valid_from: 2026-10-02\nvalidity: current\n---\n# Title\n\nBody\n",
+        )
+
+    def test_a_body_line_that_looks_like_updated_is_left_alone(self):
+        rendered = "---\ntype: memory\n---\n# Title\n\nupdated: yes\n"
+        out = nm.apply_temporal(rendered, None, "2026-10-02", self.TODAY)
+        self.assertEqual(
+            out,
+            "---\ntype: memory\nvalid_from: 2026-10-02\nvalidity: current\n"
+            "---\n# Title\n\nupdated: yes\n",
+        )
+
+    def test_source_date_uses_the_creation_time_when_the_system_has_one(self):
+        born = time.mktime((2026, 9, 17, 12, 0, 0, 0, 0, -1))
+        stat_result = mock.Mock(st_birthtime=born, st_mtime=time.time())
+        with mock.patch.object(nm.os, "stat", return_value=stat_result):
+            self.assertEqual(nm.memory_source_date("/x/y.md"), "2026-09-17")
+
+    def test_source_date_falls_back_to_the_modification_time(self):
+        modified = time.mktime((2026, 10, 5, 12, 0, 0, 0, 0, -1))
+        stat_result = mock.Mock(spec=["st_mtime"], st_mtime=modified)
+        with mock.patch.object(nm.os, "stat", return_value=stat_result):
+            self.assertEqual(nm.memory_source_date("/x/y.md"), "2026-10-05")
+
+    def test_source_date_of_a_missing_file_is_none(self):
+        self.assertIsNone(nm.memory_source_date("/nonexistent/dir/y.md"))
+
+
+class TemporalSyncTests(EnvTestCase):
+    def sync(self, path):
+        out, popen, log = self.hook_then_worker(self.hook_payload(path))
+        return out, log
+
+    def test_a_note_that_exists_keeps_its_validity_fields_when_it_is_rewritten(self):
+        server = self.start_server()
+        server.state.files[EXPECTED_VAULT] = SUPERSEDED_NOTE
+        self.write_token()
+        self.sync(self.write_memory())
+        self.assertEqual(server.state.reads, [EXPECTED_VAULT])
+        content = server.state.writes[0]["content"]
+        head = content.split("\n---\n", 1)[0]
+        for line in (
+            "valid_from: 2026-03-02",
+            "validity: superseded",
+            'superseded_by: "[[Newer note]]"',
+            "valid_until: 2026-05-01",
+        ):
+            self.assertEqual(head.split("\n").count(line), 1, line)
+        self.assertIn("\nupdated: %s\n" % time.strftime("%Y-%m-%d"), content)
+        self.assertNotIn("Old body", content)  # the body is the new summary
+
+    def test_a_new_note_gets_the_creation_date_of_the_memory_file(self):
+        server = self.start_server()
+        self.write_token()
+        with mock.patch.object(nm, "memory_source_date", return_value="2026-09-17"):
+            self.sync(self.write_memory())
+        content = server.state.writes[0]["content"]
+        self.assertIn("\nupdated: %s\nvalid_from: 2026-09-17\nvalidity: current\n---\n" % time.strftime("%Y-%m-%d"), content)
+
+    def test_the_write_carries_the_version_that_was_read(self):
+        server = self.start_server()
+        server.state.files[EXPECTED_VAULT] = SUPERSEDED_NOTE
+        server.state.versions[EXPECTED_VAULT] = "v-123"
+        self.write_token()
+        self.sync(self.write_memory())
+        self.assertEqual(server.state.writes[0]["ifMatch"], "v-123")
+
+    def test_a_note_without_a_version_is_written_without_if_match(self):
+        server = self.start_server()
+        self.write_token()
+        self.sync(self.write_memory())
+        self.assertNotIn("ifMatch", server.state.writes[0])
+
+    def test_a_failed_read_stops_the_sync_and_writes_nothing(self):
+        server = self.start_server()
+        server.state.read_error = "Obsidian is busy"
+        self.write_token()
+        out, log = self.sync(self.write_memory())
+        self.assertEqual(server.state.writes, [])
+        self.assertIn("ERROR sync failed: ", log)
+        self.assertIn("vault_read failed: Obsidian is busy", log)
+
+    def test_inline_date_fields_in_the_summary_survive_the_redaction(self):
+        server = self.start_server()
+        self.write_token()
+        os.environ["FAKE_CLAUDE_OUTPUT"] = json.dumps(
+            {
+                "summary": "Status layanan.",
+                "body": "## Keputusan & alasan\n\n- Server lama dipakai. [superseded:: 2026-12-05]\n- Server baru dipakai. [since:: 2026-12-05]\n",
+            }
+        )
+        code, out, err = self.run_cli(["push", self.write_memory()])
+        self.assertEqual(code, 0, err)
+        content = server.state.writes[0]["content"]
+        self.assertIn("- Server lama dipakai. [superseded:: 2026-12-05]\n", content)
+        self.assertIn("- Server baru dipakai. [since:: 2026-12-05]\n", content)
+
+    def test_the_summary_prompt_asks_to_keep_the_inline_date_fields(self):
+        self.assertIn("[since:: 2026-11-14]", nm.SUMMARY_PROMPT)
+        self.assertIn("[superseded:: 2026-12-05]", nm.SUMMARY_PROMPT)
+        self.assertIn("Never add one", nm.SUMMARY_PROMPT)
+
+    def test_a_string_is_still_written_as_it_is(self):
+        server = self.start_server()
+        self.write_token()
+        nm.vault_write_with_auth("Memory/x.md", "plain text\n")
+        self.assertEqual(server.state.reads, [])
+        self.assertEqual(
+            server.state.writes, [{"path": "Memory/x.md", "content": "plain text\n"}]
         )
 
 
@@ -3273,6 +3514,7 @@ class SummaryPipelineTests(EnvTestCase):
             expected_note(
                 "Ringkasan Wants clean and compact UI.",
                 "## Ringkasan\n\nCatatan: Wants clean and compact UI.\n",
+                written=False,
             ),
         )
 
@@ -3893,6 +4135,7 @@ class SummarizeCommandTests(EnvTestCase):
             expected_note(
                 "Ringkasan Wants clean and compact UI.",
                 "## Ringkasan\n\nCatatan: Wants clean and compact UI.\n",
+                written=False,
             ),
         )
         self.assertEqual(
