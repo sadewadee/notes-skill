@@ -5,7 +5,7 @@ description: "Use whenever the Obsidian notes MCP is connected to remember: reca
 
 # Remembering Notes (Obsidian second brain)
 
-The Obsidian vault behind the notes MCP (tools named vault_read, vault_patch, search_query, search_simple, ...) is the user's long-term memory. Chat memory and conversation history are partial; the vault holds the fuller record.
+The Obsidian vault behind the notes MCP (tools named vault_read, vault_patch, search_query, search_simple, and on some servers search and related, ...) is the user's long-term memory. Chat memory and conversation history are partial; the vault holds the fuller record.
 
 **Which tools count as the notes MCP:** any connected MCP server that exposes these vault tools, whatever prefix the client gives them. A direct connector shows them as `mcp__<server>__vault_read`; a gateway that bundles several servers may namespace them, as in `mcp__<gateway>__obsidian__vault_read`. The arguments are the same either way. When more than one server exposes them, they usually reach the same vault: pick one and stay with it for the session. Treat the vault as unavailable only when no connected server exposes them.
 
@@ -64,8 +64,8 @@ Dates are absolute ISO dates. Do not invent precision: when only a month is know
 **Mirrored notes** (`Memory/Claude Code/…`, see section 3 below): the hook rewrites the whole note on every sync. It keeps `valid_from`, `validity`, `superseded_by` and `valid_until` from the note that is already in the vault, so those four frontmatter fields can be set by hand and survive the next sync. Inline fields in the body do not survive unless the memory file itself holds them. Record the change of a fact in the curated note under `Memory/Projects/` or `Memory/Infra & Ops/`, not in a mirrored body.
 
 **Reading rules**
-- Recall prefers current facts. Skip notes with `validity: superseded` and lines marked `[superseded::]` unless the question is about history or about a past date. To filter, exclude them in `search_query`: `{"!=":[{"var":"frontmatter.validity"},"superseded"]}`.
-- "What was true on date D": use the facts whose `[since::]` or `valid_from` is on or before D and that were not yet superseded on D.
+- Recall prefers current facts. Skip notes with `validity: superseded` and lines marked `[superseded::]` unless the question is about history or about a past date. To filter, exclude them in `search_query`: `{"!=":[{"var":"frontmatter.validity"},"superseded"]}`. `search` hides them by default (`include_superseded: true` shows them).
+- "What was true on date D": use the facts whose `[since::]` or `valid_from` is on or before D and that were not yet superseded on D. With `search`, pass `as_of: D`.
 - When you quote a superseded fact, say that it is superseded, give its date, and name the line or note that replaces it.
 
 ## 1. Recall
@@ -79,7 +79,8 @@ Dates are absolute ISO dates. Do not invent precision: when only a month is know
 
 **Steps:**
 1. For a recall that is more than one quick read, say in one short line what you are looking up.
-2. **Metadata first** with `search_query` (JsonLogic). Examples:
+2. **Search by meaning** with `search` when the server has it: `{"query": "<the question in plain words>", "folder": "Memory"}`. It matches paraphrases and other languages and hides superseded notes. Use `related` on a hit to find the notes linked to it. Go on with the steps below for exact metadata filters, or when the server has no `search` tool.
+3. **Metadata first** with `search_query` (JsonLogic). Examples:
    - By type and focus: `{"and":[{"==":[{"var":"frontmatter.type"},"memory"]},{"in":["backend",{"var":"frontmatter.focus"}]}]}`
    - Recently updated: `{">=":[{"var":"frontmatter.updated"},"2026-11-01"]}`
    - By tag: `{"in":["memory/web-product",{"var":"tags"}]}`
@@ -87,10 +88,10 @@ Dates are absolute ISO dates. Do not invent precision: when only a month is know
    - For a known name, `vault_list` on the folder is often fastest.
    - `regexp` is JavaScript: inline flags like `(?i)` throw an error. Use character classes such as `[Dd]ashboard`.
    - Heading targets for `vault_read` and `vault_patch` start at the H1: `["<H1 title>", "Section"]`. Some project notes use a prefixed H1 ("Acme Billing: ..."). Take the path from `vault_get_document_map` instead of guessing it.
-3. **Full text** with `search_simple`, 1 to 3 distinctive terms (not common words). Keep to `Memory/` hits; the learning library is analyzing-notes' job.
-4. **Start with 2 to 5 hits, then use judgment.** Read more when notes disagree or point to better notes; stop once new notes stop changing the answer. For notes over ~8 KB, read just the needed heading with a targeted `vault_read`.
-5. **Answer** first, then the supporting facts with `[[wikilink]]` sources. State the age of time-sensitive facts ("per 2026-09-08"). Prefer current facts and say when you rely on a superseded one (see Validity). Status lines can be stale: verify against code or the live system before acting on them.
-6. Nothing relevant: say so in one line and carry on. Never invent vault content.
+4. **Full text** with `search_simple`, 1 to 3 distinctive terms (not common words). Keep to `Memory/` hits; the learning library is analyzing-notes' job.
+5. **Start with 2 to 5 hits, then use judgment.** Read more when notes disagree or point to better notes; stop once new notes stop changing the answer. For notes over ~8 KB, read just the needed heading with a targeted `vault_read`.
+6. **Answer** first, then the supporting facts with `[[wikilink]]` sources. State the age of time-sensitive facts ("per 2026-09-08"). Prefer current facts and say when you rely on a superseded one (see Validity). Status lines can be stale: verify against code or the live system before acting on them.
+7. Nothing relevant: say so in one line and carry on. Never invent vault content.
 
 **Big recall (roughly 10 or more notes):** delegate to a subagent (haiku for plain lookup, sonnet for synthesis). This keeps the main context small. Brief it with the question, the queries to run, and this output contract:
 1. **Summary** (200 to 500 words; up to 1000 for a large recall). Shape fits the findings: short answer, sections, comparison or timeline. Keep specifics (names, numbers, error messages, dates). Focus on the problem, the decision and its reason, rejected alternatives and gotchas. No raw excerpts, no pasted search results, no commentary about the search itself.

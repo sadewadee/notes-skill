@@ -29,13 +29,15 @@ State in one line what is being analyzed, what decision it serves, and which foc
 - Copy: Joseph Sugarman (slippery slide, curiosity), Paul Graham (plain and true), Julian Shapiro (hooks, clarity, concision).
 
 ### 2. Library (what experts teach)
-1. Translate the question into 3 to 6 English concept names (a dashboard audit, for example: Heuristic Evaluation, Usability Heuristics, Severity Rating, Visual Hierarchy, KPI Card, Preattentive Features). `vault_list` on `Concepts/` once per session, then read the matching concept notes: their `Mentions` section lists the relevant videos with a one-line takeaway each.
-2. Find videos directly: `search_query` with `{"and":[{"==":[{"var":"frontmatter.type"},"youtube-video"]},{">=":[{"var":"frontmatter.relevance"},2]},{"regexp":["[Dd]ashboard|[Hh]euristic|[Aa]udit",{"var":"path"}]}]}`. Add `{"in":["ui-ux",{"var":"frontmatter.focus"}]}` to stay inside one focus area.
-3. For broad questions, read the `Paling relevan (skor 3)` section of `Focus/<Area>.md`.
-4. Read the video notes' `Key points` and `Actionable ideas` (document map first; the H1 is the video title). When sources overlap, prefer relevance 3, then newer videos. Open a transcript only for exact wording.
-5. **Thin or stale library**: if nothing fits, or only old sources on a fast-moving topic, say so in one line, then supplement with web search and label it apart from vault knowledge. If the gap matters to a focus area, suggest a channel or video for `yt-brain` to add.
+1. If the notes MCP has a `search` tool, start there: `search` with the question in plain words (any language) and `folder: "YouTube"` or `folder: "Concepts"`, plus `focus`, `channel` or `min_relevance: 2` when they narrow it. It ranks by meaning and keywords together, so you do not need the exact wording. Then call `related` on the best one or two hits to find the videos and concepts linked to them. Use the steps below to go deeper or when the server has no `search` tool.
+2. Translate the question into 3 to 6 English concept names (a dashboard audit, for example: Heuristic Evaluation, Usability Heuristics, Severity Rating, Visual Hierarchy, KPI Card, Preattentive Features). `vault_list` on `Concepts/` once per session, then read the matching concept notes: their `Mentions` section lists the relevant videos with a one-line takeaway each.
+3. Find videos directly: `search_query` with `{"and":[{"==":[{"var":"frontmatter.type"},"youtube-video"]},{">=":[{"var":"frontmatter.relevance"},2]},{"regexp":["[Dd]ashboard|[Hh]euristic|[Aa]udit",{"var":"path"}]}]}`. Add `{"in":["ui-ux",{"var":"frontmatter.focus"}]}` to stay inside one focus area.
+4. For broad questions, read the `Paling relevan (skor 3)` section of `Focus/<Area>.md`.
+5. Read the video notes' `Key points` and `Actionable ideas` (document map first; the H1 is the video title). When sources overlap, prefer relevance 3, then newer videos. Open a transcript only for exact wording.
+6. **Thin or stale library**: if nothing fits, or only old sources on a fast-moving topic, say so in one line, then supplement with web search and label it apart from vault knowledge. If the gap matters to a focus area, suggest a channel or video for `yt-brain` to add.
 
 ### 3. Context (the user's reality, read only)
+- Find the project and brand notes with `search` and `folder: "Memory"` when the server has it. Superseded notes are hidden by default; set `include_superseded: true` only for questions about history.
 - The project notes for whatever is being analyzed: decisions, constraints, gotchas, owner complaints.
 - The brand note in `Memory/Brands/` for any UI, visual or copy work. Never recommend anything listed under `Arah yang ditolak`; if a recommendation conflicts with a brand rule, say so and let the user decide.
 - `Memory/Knowledge/`: prior research on the same topic. Build on it instead of redoing it.
@@ -58,7 +60,7 @@ Be honest about evidence: separate what the library says, what the notes say, an
 ## Vault mechanics
 - `regexp` in `search_query` is JavaScript: inline flags like `(?i)` throw an error. Use character classes such as `[Dd]ashboard`.
 - Heading targets start at the H1: `["<H1 title>", "Section"]`. Get the path from `vault_get_document_map` instead of guessing.
-- A broad `search_simple` ("dashboard") matches hundreds of files: search the library and the own record with separate queries so one never crowds out the other.
+- `search_simple` needs every word to match, so a question in natural language returns nothing; use it for one exact, distinctive term only. A broad term ("dashboard") matches hundreds of files. Search the library and the own record with separate queries (or separate `folder` values in `search`) so one never crowds out the other.
 - Start with a handful of notes per side and read more when sources disagree or the task is big; stop once new notes stop changing the answer.
 - Big analyses (roughly 10 or more notes, or long transcripts): delegate the reading to a subagent (haiku for lookup, sonnet for synthesis). Brief it with the question, the concept names and queries to run, and this output contract:
   1. **Summary** (200 to 500 words; up to 1000 for a large analysis), split into what the library teaches and what the user's own notes say, never mixed. Keep specifics (principles, numbers, method steps, owner decisions). No raw excerpts, no pasted search results, no commentary about the search itself.
@@ -68,5 +70,5 @@ Be honest about evidence: separate what the library says, what the notes say, an
   Check the statuses before building the answer on a source: anything only skimmed is a lead, not evidence. Read it yourself if a recommendation depends on it.
 - Never edit `YouTube/`, `Topics/`, `Concepts/`, `People/` or `Focus/`: they belong to the `yt-brain` worker.
 - If the vault or the folders here look different, read `About this vault.md` and follow what the vault actually contains.
-- The notes MCP is any connected server that exposes the vault tools (`vault_read`, `vault_list`, `search_query`, `search_simple`, ...), under whatever prefix: a direct connector (`mcp__<server>__vault_read`) or a gateway that namespaces them (`mcp__<gateway>__obsidian__vault_read`). If several expose them, use one for the whole analysis.
+- The notes MCP is any connected server that exposes the vault tools (`vault_read`, `vault_list`, `search_query`, `search_simple`, and on some servers `search` and `related`, ...), under whatever prefix: a direct connector (`mcp__<server>__vault_read`) or a gateway that namespaces them (`mcp__<gateway>__obsidian__vault_read`). If several expose them, use one for the whole analysis.
 - If no connected server exposes them, say so in one line and answer from general knowledge, labelled as such.
