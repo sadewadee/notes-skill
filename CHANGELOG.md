@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.0
+
+- Both skills use the vault tools `search` and `related` when the notes MCP has them. `search` ranks notes by meaning and keywords together, matches paraphrases and other languages, filters by folder, type, focus, channel, relevance and date, and hides notes with `validity: superseded` unless `include_superseded` is set; `as_of` answers "what was true on date D". `related` lists the notes linked to a note through links, shared concepts, topics or people, and channel. Servers without these tools keep the `search_query` and `search_simple` workflow, which the skills still describe.
+- `search_simple` is described as an exact-term tool: it needs every word to match, so a question in natural language returns nothing.
+- `dist/*.skill` rebuilt from the updated skills.
+
 ## 1.2.0
 
 - Memory notes carry temporal validity. `remembering-notes` has a new "Validity" section: the frontmatter fields `valid_from`, `updated` and `validity` (`current`, `superseded` or `historical`, plus `superseded_by` and `valid_until` for a superseded note), and the inline fields `[since:: YYYY-MM-DD]` and `[superseded:: YYYY-MM-DD]` for a fact inside a note. Recall skips superseded notes and lines by default, a change of a fact keeps the old line with `[superseded::]` and adds the new one with `[since::]` instead of replacing it, and the search examples can filter on `frontmatter.validity`. The existing `status` field (the lifecycle of a project) is not touched, and `validity` is a separate field.

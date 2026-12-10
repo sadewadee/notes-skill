@@ -8,7 +8,7 @@
       "name": "notes-skill",
       "source": "./",
       "description": "Obsidian second-brain skills plus auto-sync of Claude Code memory to the notes MCP vault.",
-      "version": "1.2.0"
+      "version": "1.3.0"
     }
   ]
 }
